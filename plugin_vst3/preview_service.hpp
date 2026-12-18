@@ -30,11 +30,14 @@ public:
     using DawInfoProvider = std::function<ServiceDawInfo()>;
     using DawInfoCallback = std::function<void(const ServiceDawInfo&)>;
     using HostParamApplier = std::function<void(vstmsg::WireParams&)>;
-    using RenderCallback = std::function<void(const std::string& src, const std::string& out, bool ok)>;
+    using RenderCallback = std::function<void(const std::string& src, const std::string& out, bool ok,
+                                              int64_t generation)>;
 
     PreviewService(PlaybackEngine& engine, std::filesystem::path render_cache_dir,
                    DawInfoProvider daw_provider, DawInfoCallback daw_callback,
-                   HostParamApplier param_applier, RenderCallback render_callback);
+                   HostParamApplier param_applier, RenderCallback render_callback,
+                   size_t preview_cache_bytes = 64ull * 1024 * 1024,
+                   uint64_t render_cache_limit_bytes = 1024ull * 1024 * 1024);
     ~PreviewService();
     PreviewService(const PreviewService&) = delete;
     PreviewService& operator=(const PreviewService&) = delete;
@@ -47,7 +50,7 @@ public:
     void stopPlayback();
     void seek(uint32_t frame);
     void prefetch(const std::vector<std::string>& paths);
-    void render(const std::string& path, const vstmsg::WireParams& wire);
+    void render(const std::string& path, const vstmsg::WireParams& wire, int64_t generation = 0);
     void resetEngine();
 
 private:
@@ -59,6 +62,7 @@ private:
         std::vector<std::string> paths;
         vstmsg::WireParams wire;
         uint32_t seek_frame = 0;
+        int64_t generation = 0;
     };
 
     void enqueue(Task&& task);
@@ -75,6 +79,7 @@ private:
     HostParamApplier param_applier_;
     RenderCallback render_callback_;
     PreviewCache cache_{64ull * 1024 * 1024};
+    uint64_t render_cache_limit_bytes_ = 1024ull * 1024 * 1024;
 
     std::mutex mutex_;
     std::condition_variable cv_;

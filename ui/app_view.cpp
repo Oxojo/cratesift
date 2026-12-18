@@ -72,6 +72,12 @@ AppView::AppView(AppController* controller) : controller_(controller) {
 
 AppView::~AppView() = default;
 
+std::string AppView::consumePendingDrag() {
+    std::string path = std::move(pending_drag_path_);
+    pending_drag_path_.clear();
+    return path;
+}
+
 void AppView::processPendingState() {
     {
         std::vector<std::string> paths;
@@ -236,7 +242,6 @@ void AppView::loadWaveformPeaks(const std::shared_ptr<MmapSnapshot>& snap,
 void AppView::triggerParamsUpdate() {
     if (!controller_) return;
     controller_->updatePreviewParams();
-    render_dirty_ = true;
 }
 
 void AppView::handleShortcuts(const std::shared_ptr<MmapSnapshot>& snap) {
@@ -571,7 +576,8 @@ void AppView::drawRow(int row, uint32_t snapshot_index, float row_width,
                 local_status_time_ = ImGui::GetTime();
             }
         }
-        platform::startFileDrag(native_window, {drag_path}, true);
+        (void)native_window;
+        pending_drag_path_ = drag_path;
     }
     if (!active && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
         drag_started_ = false;
@@ -863,7 +869,10 @@ void AppView::drawWaveformDock(float width, float height, const std::shared_ptr<
                     path.clear();
                 }
             }
-            if (!path.empty()) platform::startFileDrag(native_window, {path}, true);
+            if (!path.empty()) {
+                (void)native_window;
+                pending_drag_path_ = path;
+            }
         }
     };
     drag_grip("Drag Original", false);
@@ -986,10 +995,6 @@ void AppView::draw(float width, float height, void* native_window) {
     ImGui::End();
     ImGui::PopStyleVar(3);
 
-    if (render_dirty_ && !ImGui::IsMouseDown(ImGuiMouseButton_Left) && !ImGui::IsAnyItemActive()) {
-        controller_->requestRender();
-        render_dirty_ = false;
-    }
     first_frame_ = false;
 }
 

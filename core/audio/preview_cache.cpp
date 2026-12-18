@@ -23,7 +23,9 @@ std::shared_ptr<const AudioBuffer> PreviewCache::getOrLoad(const std::string& pa
         touch(path);
         return it->second.buffer;
     }
-    DecodeResult decoded = Decoder::decodeFile(pathFromUtf8(path));
+    // Cap decoded preview length (~125 s at 48 kHz, 48 MB stereo) to protect DAW memory.
+    constexpr uint32_t kMaxPreviewFrames = 6'000'000;
+    DecodeResult decoded = Decoder::decodeFile(pathFromUtf8(path), kMaxPreviewFrames);
     if (!decoded.ok()) {
         if (error) *error = decoded.error;
         return nullptr;

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 #define DR_WAV_IMPLEMENTATION
@@ -28,27 +29,20 @@ constexpr uint32_t kDecodeChunkFrames = 16384;
 
 struct PlanarBuilder {
     AudioBuffer buffer;
-    std::vector<float> interleaved;
-    uint32_t limit = 0;
 
     void begin(uint32_t sample_rate, uint32_t channels, uint64_t estimated_frames) {
         buffer.sample_rate = sample_rate;
         buffer.channels = std::max<uint32_t>(1, channels);
-        uint64_t reserve_frames = estimated_frames;
-        if (limit > 0 && reserve_frames > limit) reserve_frames = limit;
-        if (reserve_frames > 0 && reserve_frames < (1ULL << 31)) {
-            for (uint32_t c = 0; c < buffer.channels; ++c) {
-                // reserve in one allocation below
-            }
-            buffer.data.reserve(static_cast<size_t>(reserve_frames) * buffer.channels);
-        }
         buffer.frames = 0;
+        buffer.total_frames = estimated_frames > 0 && estimated_frames <= 0xFFFFFFFEull
+                                  ? static_cast<uint32_t>(estimated_frames)
+                                  : 0;
     }
 
-    void appendInterleaved(const float* src, uint32_t frames) {
+    void appendInterleaved(const float* src, uint32_t frames, uint32_t limit) {
         if (frames == 0) return;
         if (limit > 0) {
-            uint32_t remaining = limit > buffer.frames ? limit - buffer.frames : 0;
+            const uint32_t remaining = limit > buffer.frames ? limit - buffer.frames : 0;
             frames = std::min(frames, remaining);
             if (frames == 0) return;
         }
@@ -57,8 +51,7 @@ struct PlanarBuilder {
         buffer.data.resize(old_size + static_cast<size_t>(frames) * ch);
         const uint32_t old_frames = buffer.frames;
         const uint32_t new_frames = old_frames + frames;
-        // New planar layout: [ch][new_frames]. Move old channel data to their new
-        // stride first (from the last channel backwards to avoid overwrite).
+        // New planar layout: [ch][new_frames]. Move channel blocks back-to-front.
         if (old_frames > 0) {
             for (uint32_t c = ch; c-- > 0;) {
                 float* dst = buffer.data.data() + static_cast<size_t>(c) * new_frames;
@@ -69,7 +62,8 @@ struct PlanarBuilder {
         for (uint32_t c = 0; c < ch; ++c) {
             float* dst = buffer.data.data() + static_cast<size_t>(c) * new_frames + old_frames;
             for (uint32_t i = 0; i < frames; ++i) {
-                dst[i] = src[static_cast<size_t>(i) * ch + c];
+                const float v = src[static_cast<size_t>(i) * ch + c];
+                dst[i] = std::isfinite(v) ? v : 0.0f;
             }
         }
         buffer.frames = new_frames;
@@ -82,11 +76,13 @@ DecodeResult finalize(PlanarBuilder& builder, bool force_mono) {
         result.error = "no audio frames decoded";
         return result;
     }
+    if (builder.buffer.total_frames == 0) builder.buffer.total_frames = builder.buffer.frames;
     if (force_mono && builder.buffer.channels > 1) {
         auto mono = std::make_shared<AudioBuffer>();
         mono->sample_rate = builder.buffer.sample_rate;
         mono->channels = 1;
         mono->frames = builder.buffer.frames;
+        mono->total_frames = builder.buffer.total_frames;
         mono->data.assign(mono->frames, 0.0f);
         const float scale = 1.0f / static_cast<float>(builder.buffer.channels);
         for (uint32_t c = 0; c < builder.buffer.channels; ++c) {
@@ -100,71 +96,171 @@ DecodeResult finalize(PlanarBuilder& builder, bool force_mono) {
     return result;
 }
 
-DecodeResult decodeWav(const std::vector<uint8_t>& bytes, uint32_t max_frames, bool force_mono) {
+DecodeResult decodeWav(drwav& wav, uint32_t max_frames, bool force_mono) {
     DecodeResult result;
-    drwav wav{};
-    if (!drwav_init_memory(&wav, bytes.data(), bytes.size(), nullptr)) {
-        result.error = "failed to parse WAV";
-        return result;
-    }
     PlanarBuilder builder;
-    builder.limit = max_frames;
     builder.begin(wav.sampleRate, wav.channels, wav.totalPCMFrameCount);
-    std::vector<float> interleaved(static_cast<size_t>(kDecodeChunkFrames) * std::max<uint32_t>(1, wav.channels));
+    const uint32_t ch = builder.buffer.channels;
+    std::vector<float> interleaved(static_cast<size_t>(kDecodeChunkFrames) * ch);
     while (true) {
         drwav_uint64 got = drwav_read_pcm_frames_f32(&wav, kDecodeChunkFrames, interleaved.data());
         if (got == 0) break;
-        builder.appendInterleaved(interleaved.data(), static_cast<uint32_t>(got));
+        builder.appendInterleaved(interleaved.data(), static_cast<uint32_t>(got), max_frames);
         if (max_frames > 0 && builder.buffer.frames >= max_frames) break;
     }
     drwav_uninit(&wav);
     return finalize(builder, force_mono);
 }
 
-DecodeResult decodeFlac(const std::vector<uint8_t>& bytes, uint32_t max_frames, bool force_mono) {
+DecodeResult decodeWavFile(const fs::path& path, uint32_t max_frames, bool force_mono) {
+    drwav wav{};
+#ifdef _WIN32
+    if (!drwav_init_file_w(&wav, path.c_str(), nullptr)) {
+#else
+    const std::string p = utf8FromPath(path);
+    if (!drwav_init_file(&wav, p.c_str(), nullptr)) {
+#endif
+        DecodeResult r;
+        r.error = "failed to parse WAV";
+        return r;
+    }
+    return decodeWav(wav, max_frames, force_mono);
+}
+
+DecodeResult decodeWavMemory(const std::vector<uint8_t>& bytes, uint32_t max_frames, bool force_mono) {
     DecodeResult result;
-    drflac* flac = drflac_open_memory(bytes.data(), bytes.size(), nullptr);
-    if (!flac) {
-        result.error = "failed to parse FLAC";
+    drwav wav{};
+    if (!drwav_init_memory(&wav, bytes.data(), bytes.size(), nullptr)) {
+        result.error = "failed to parse WAV";
         return result;
     }
+    return decodeWav(wav, max_frames, force_mono);
+}
+
+DecodeResult decodeFlac(drflac* flac, uint32_t max_frames, bool force_mono) {
     PlanarBuilder builder;
-    builder.limit = max_frames;
     builder.begin(flac->sampleRate, flac->channels, flac->totalPCMFrameCount);
-    std::vector<float> interleaved(static_cast<size_t>(kDecodeChunkFrames) * std::max<uint32_t>(1, flac->channels));
+    const uint32_t ch = builder.buffer.channels;
+    std::vector<float> interleaved(static_cast<size_t>(kDecodeChunkFrames) * ch);
     while (true) {
         drflac_uint64 got = drflac_read_pcm_frames_f32(flac, kDecodeChunkFrames, interleaved.data());
         if (got == 0) break;
-        builder.appendInterleaved(interleaved.data(), static_cast<uint32_t>(got));
+        builder.appendInterleaved(interleaved.data(), static_cast<uint32_t>(got), max_frames);
         if (max_frames > 0 && builder.buffer.frames >= max_frames) break;
     }
     drflac_close(flac);
     return finalize(builder, force_mono);
 }
 
-DecodeResult decodeMp3(const std::vector<uint8_t>& bytes, uint32_t max_frames, bool force_mono) {
+DecodeResult decodeFlacFile(const fs::path& path, uint32_t max_frames, bool force_mono) {
     DecodeResult result;
-    drmp3 mp3{};
-    if (!drmp3_init_memory(&mp3, bytes.data(), bytes.size(), nullptr)) {
-        result.error = "failed to parse MP3";
+#ifdef _WIN32
+    drflac* flac = drflac_open_file_w(path.c_str(), nullptr);
+#else
+    const std::string p = utf8FromPath(path);
+    drflac* flac = drflac_open_file(p.c_str(), nullptr);
+#endif
+    if (!flac) {
+        result.error = "failed to parse FLAC";
         return result;
     }
-    PlanarBuilder builder;
-    builder.limit = max_frames;
+    return decodeFlac(flac, max_frames, force_mono);
+}
+
+DecodeResult decodeFlacMemory(const std::vector<uint8_t>& bytes, uint32_t max_frames, bool force_mono) {
+    DecodeResult result;
+    drflac* flac = drflac_open_memory(bytes.data(), bytes.size(), nullptr);
+    if (!flac) {
+        result.error = "failed to parse FLAC";
+        return result;
+    }
+    return decodeFlac(flac, max_frames, force_mono);
+}
+
+DecodeResult decodeMp3(drmp3& mp3, uint32_t max_frames, bool force_mono) {
     drmp3_uint64 total = drmp3_get_pcm_frame_count(&mp3);
+    PlanarBuilder builder;
     builder.begin(mp3.sampleRate, mp3.channels, total);
-    std::vector<float> interleaved(static_cast<size_t>(kDecodeChunkFrames) * std::max<uint32_t>(1, mp3.channels));
+    const uint32_t ch = builder.buffer.channels;
+    std::vector<float> interleaved(static_cast<size_t>(kDecodeChunkFrames) * ch);
     while (true) {
         drmp3_uint64 got = drmp3_read_pcm_frames_f32(&mp3, kDecodeChunkFrames, interleaved.data());
         if (got == 0) break;
-        builder.appendInterleaved(interleaved.data(), static_cast<uint32_t>(got));
+        builder.appendInterleaved(interleaved.data(), static_cast<uint32_t>(got), max_frames);
         if (max_frames > 0 && builder.buffer.frames >= max_frames) break;
     }
     drmp3_uninit(&mp3);
     return finalize(builder, force_mono);
 }
 
-DecodeResult decodeOgg(const std::vector<uint8_t>& bytes, uint32_t max_frames, bool force_mono) {
+DecodeResult decodeMp3File(const fs::path& path, uint32_t max_frames, bool force_mono) {
+    DecodeResult result;
+    drmp3 mp3{};
+#ifdef _WIN32
+    if (!drmp3_init_file_w(&mp3, path.c_str(), nullptr)) {
+#else
+    const std::string p = utf8FromPath(path);
+    if (!drmp3_init_file(&mp3, p.c_str(), nullptr)) {
+#endif
+        result.error = "failed to parse MP3";
+        return result;
+    }
+    return decodeMp3(mp3, max_frames, force_mono);
+}
+
+DecodeResult decodeMp3Memory(const std::vector<uint8_t>& bytes, uint32_t max_frames, bool force_mono) {
+    DecodeResult result;
+    drmp3 mp3{};
+    if (!drmp3_init_memory(&mp3, bytes.data(), bytes.size(), nullptr)) {
+        result.error = "failed to parse MP3";
+        return result;
+    }
+    return decodeMp3(mp3, max_frames, force_mono);
+}
+
+DecodeResult decodeOgg(stb_vorbis* vorbis, FILE* file_to_close, uint32_t max_frames, bool force_mono) {
+    PlanarBuilder builder;
+    stb_vorbis_info info = stb_vorbis_get_info(vorbis);
+    builder.begin(static_cast<uint32_t>(info.sample_rate), static_cast<uint32_t>(info.channels),
+                  stb_vorbis_stream_length_in_samples(vorbis));
+    const uint32_t ch = builder.buffer.channels;
+    std::vector<float> interleaved(static_cast<size_t>(kDecodeChunkFrames) * ch);
+    while (true) {
+        int got = stb_vorbis_get_samples_float_interleaved(
+            vorbis, static_cast<int>(ch), interleaved.data(), static_cast<int>(kDecodeChunkFrames * ch));
+        if (got <= 0) break;
+        builder.appendInterleaved(interleaved.data(), static_cast<uint32_t>(got), max_frames);
+        if (max_frames > 0 && builder.buffer.frames >= max_frames) break;
+    }
+    stb_vorbis_close(vorbis);
+    if (file_to_close) std::fclose(file_to_close);
+    return finalize(builder, force_mono);
+}
+
+DecodeResult decodeOggFile(const fs::path& path, uint32_t max_frames, bool force_mono) {
+    DecodeResult result;
+    FILE* f = nullptr;
+#ifdef _WIN32
+    f = _wfopen(path.c_str(), L"rb");
+#else
+    const std::string p = utf8FromPath(path);
+    f = std::fopen(p.c_str(), "rb");
+#endif
+    if (!f) {
+        result.error = "failed to open OGG";
+        return result;
+    }
+    int error = 0;
+    stb_vorbis* vorbis = stb_vorbis_open_file(f, 0, &error, nullptr);
+    if (!vorbis) {
+        std::fclose(f);
+        result.error = "failed to parse OGG Vorbis";
+        return result;
+    }
+    return decodeOgg(vorbis, f, max_frames, force_mono);
+}
+
+DecodeResult decodeOggMemory(const std::vector<uint8_t>& bytes, uint32_t max_frames, bool force_mono) {
     DecodeResult result;
     int error = 0;
     stb_vorbis* vorbis = stb_vorbis_open_memory(bytes.data(), static_cast<int>(bytes.size()), &error, nullptr);
@@ -172,22 +268,7 @@ DecodeResult decodeOgg(const std::vector<uint8_t>& bytes, uint32_t max_frames, b
         result.error = "failed to parse OGG Vorbis";
         return result;
     }
-    stb_vorbis_info info = stb_vorbis_get_info(vorbis);
-    PlanarBuilder builder;
-    builder.limit = max_frames;
-    uint32_t estimated = stb_vorbis_stream_length_in_samples(vorbis);
-    builder.begin(static_cast<uint32_t>(info.sample_rate), static_cast<uint32_t>(info.channels), estimated);
-    const uint32_t ch = builder.buffer.channels;
-    std::vector<float> interleaved(static_cast<size_t>(kDecodeChunkFrames) * ch);
-    while (true) {
-        int got = stb_vorbis_get_samples_float_interleaved(vorbis, static_cast<int>(ch), interleaved.data(),
-                                                           static_cast<int>(kDecodeChunkFrames * ch));
-        if (got <= 0) break;
-        builder.appendInterleaved(interleaved.data(), static_cast<uint32_t>(got));
-        if (max_frames > 0 && builder.buffer.frames >= max_frames) break;
-    }
-    stb_vorbis_close(vorbis);
-    return finalize(builder, force_mono);
+    return decodeOgg(vorbis, nullptr, max_frames, force_mono);
 }
 
 DecodeResult decodeAiff(const std::vector<uint8_t>& bytes, uint32_t max_frames, bool force_mono) {
@@ -208,7 +289,7 @@ DecodeResult decodeAiff(const std::vector<uint8_t>& bytes, uint32_t max_frames, 
     const uint8_t* sound_data = nullptr;
     uint32_t sound_size = 0;
     bool is_aifc = false;
-    uint32_t aifc_compression = 0; // 'NONE' = BE PCM, 'sowt' = LE PCM, 'fl32'/'FL32' = float32
+    uint32_t aifc_compression = 0;
     while (pos + 8 <= bytes.size()) {
         const uint8_t* id = bytes.data() + pos;
         uint32_t size = be32(bytes.data() + pos + 4);
@@ -218,7 +299,6 @@ DecodeResult decodeAiff(const std::vector<uint8_t>& bytes, uint32_t max_frames, 
             channels = be16(bytes.data() + pos);
             num_frames = be32(bytes.data() + pos + 2);
             bits = be16(bytes.data() + pos + 6);
-            // 80-bit extended float sample rate
             const uint8_t* ext = bytes.data() + pos + 8;
             int exp = ((ext[0] & 0x7F) << 8) | ext[1];
             uint64_t mantissa = 0;
@@ -249,21 +329,22 @@ DecodeResult decodeAiff(const std::vector<uint8_t>& bytes, uint32_t max_frames, 
         result.error = "AIFF missing COMM/SSND";
         return result;
     }
-    bool little_endian = is_aifc && aifc_compression == 0x736F7774u; // 'sowt'
-    bool is_float = is_aifc && (aifc_compression == 0x666C3332u || aifc_compression == 0x464C3332u);
-    bool is_aifc_none = !is_aifc || aifc_compression == 0x4E4F4Eu; // 'NONE'
-    uint32_t bytes_per_sample = (bits + 7) / 8;
+    const bool little_endian = is_aifc && aifc_compression == 0x736F7774u; // 'sowt'
+    const bool is_float = is_aifc && (aifc_compression == 0x666C3332u || aifc_compression == 0x464C3332u);
+    const bool is_aifc_none = !is_aifc || aifc_compression == 0x4E4F4Eu; // 'NONE'
+    const uint32_t bytes_per_sample = (bits + 7) / 8;
     if (bytes_per_sample == 0 || (!is_aifc_none && !is_float)) {
         result.error = "unsupported AIFF compression";
         return result;
     }
     uint32_t total_frames = sound_size / (bytes_per_sample * channels);
     if (num_frames > 0) total_frames = std::min(total_frames, num_frames);
-    if (max_frames > 0) total_frames = std::min(total_frames, max_frames);
+    uint32_t decode_frames = total_frames;
+    if (max_frames > 0) decode_frames = std::min(decode_frames, max_frames);
     PlanarBuilder builder;
     builder.begin(sample_rate, channels, total_frames);
-    builder.buffer.data.assign(static_cast<size_t>(total_frames) * channels, 0.0f);
-    for (uint32_t f = 0; f < total_frames; ++f) {
+    builder.buffer.data.assign(static_cast<size_t>(decode_frames) * channels, 0.0f);
+    for (uint32_t f = 0; f < decode_frames; ++f) {
         for (uint32_t c = 0; c < channels; ++c) {
             const uint8_t* p = sound_data + (static_cast<size_t>(f) * channels + c) * bytes_per_sample;
             float v = 0.0f;
@@ -290,10 +371,10 @@ DecodeResult decodeAiff(const std::vector<uint8_t>& bytes, uint32_t max_frames, 
                 else s = (static_cast<int32_t>(p[0]) << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
                 v = static_cast<float>(static_cast<double>(s) / 2147483648.0);
             }
-            builder.buffer.data[static_cast<size_t>(c) * total_frames + f] = v;
+            builder.buffer.data[static_cast<size_t>(c) * decode_frames + f] = v;
         }
     }
-    builder.buffer.frames = total_frames;
+    builder.buffer.frames = decode_frames;
     return finalize(builder, force_mono);
 }
 
@@ -305,15 +386,24 @@ bool Decoder::isSupportedExtension(std::string_view ext) {
 }
 
 DecodeResult Decoder::decodeFile(const fs::path& path, uint32_t max_frames, bool force_mono) {
-    DecodeResult result;
-    std::vector<uint8_t> bytes;
-    if (!readFileBytes(path, bytes)) {
-        result.error = "failed to read file";
-        return result;
-    }
     std::string ext = toLowerAscii(utf8FromPath(path.extension()));
     if (!ext.empty() && ext[0] == '.') ext.erase(ext.begin());
-    return decodeMemory(bytes, ext, max_frames, force_mono);
+    if (ext == "wav") return decodeWavFile(path, max_frames, force_mono);
+    if (ext == "flac") return decodeFlacFile(path, max_frames, force_mono);
+    if (ext == "mp3") return decodeMp3File(path, max_frames, force_mono);
+    if (ext == "ogg") return decodeOggFile(path, max_frames, force_mono);
+    if (ext == "aiff" || ext == "aif" || ext == "aifc") {
+        DecodeResult result;
+        std::vector<uint8_t> bytes;
+        if (!readFileBytes(path, bytes, 512ull * 1024 * 1024)) {
+            result.error = "failed to read AIFF file";
+            return result;
+        }
+        return decodeAiff(bytes, max_frames, force_mono);
+    }
+    DecodeResult result;
+    result.error = "unsupported extension: " + ext;
+    return result;
 }
 
 DecodeResult Decoder::decodeMemory(const std::vector<uint8_t>& bytes, std::string_view extension_lower,
@@ -326,18 +416,17 @@ DecodeResult Decoder::decodeMemory(const std::vector<uint8_t>& bytes, std::strin
     std::string ext(extension_lower);
     if (!ext.empty() && ext[0] == '.') ext.erase(ext.begin());
     if (ext.empty()) {
-        // Sniff by magic when no extension is available.
         if (std::memcmp(bytes.data(), "RIFF", 4) == 0) ext = "wav";
         else if (std::memcmp(bytes.data(), "fLaC", 4) == 0) ext = "flac";
         else if (std::memcmp(bytes.data(), "FORM", 4) == 0) ext = "aiff";
         else if (std::memcmp(bytes.data(), "OggS", 4) == 0) ext = "ogg";
         else ext = "mp3";
     }
-    if (ext == "wav") return decodeWav(bytes, max_frames, force_mono);
-    if (ext == "flac") return decodeFlac(bytes, max_frames, force_mono);
+    if (ext == "wav") return decodeWavMemory(bytes, max_frames, force_mono);
+    if (ext == "flac") return decodeFlacMemory(bytes, max_frames, force_mono);
     if (ext == "aiff" || ext == "aif" || ext == "aifc") return decodeAiff(bytes, max_frames, force_mono);
-    if (ext == "mp3") return decodeMp3(bytes, max_frames, force_mono);
-    if (ext == "ogg") return decodeOgg(bytes, max_frames, force_mono);
+    if (ext == "mp3") return decodeMp3Memory(bytes, max_frames, force_mono);
+    if (ext == "ogg") return decodeOggMemory(bytes, max_frames, force_mono);
     DecodeResult r;
     r.error = "unsupported extension: " + ext;
     return r;

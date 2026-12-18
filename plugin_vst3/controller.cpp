@@ -27,7 +27,15 @@ namespace {
 
 namespace fs = std::filesystem;
 
-AnalysisEngine makeAnalysisEngine() {
+// One shared background engine per plugin module (process). Multiple plugin
+// instances share the same SQLite connection, worker pool, watchers and index
+// coordinator instead of each spawning a full set of threads and scans.
+std::mutex g_shared_engine_mutex;
+std::weak_ptr<AnalysisEngine> g_shared_engine_weak;
+
+std::shared_ptr<AnalysisEngine> acquireSharedEngine() {
+    std::lock_guard<std::mutex> lock(g_shared_engine_mutex);
+    if (auto existing = g_shared_engine_weak.lock()) return existing;
     const AppSettings settings = loadAppSettings();
     const fs::path model = settings.onnx_model_path.empty()
                                ? fs::path()
@@ -35,7 +43,16 @@ AnalysisEngine makeAnalysisEngine() {
     const fs::path runtime = settings.onnx_runtime_path.empty()
                                  ? fs::path()
                                  : pathFromUtf8(settings.onnx_runtime_path);
-    return AnalysisEngine(defaultDatabasePath(), defaultIndexDir(), model, runtime);
+    auto* raw = new AnalysisEngine(defaultDatabasePath(), defaultIndexDir(), model, runtime,
+                                   settings.max_workers);
+    std::shared_ptr<AnalysisEngine> engine(raw, [](AnalysisEngine* e) {
+        if (e) {
+            e->shutdown();
+            delete e;
+        }
+    });
+    g_shared_engine_weak = engine;
+    return engine;
 }
 
 struct PersistedProjectState {
@@ -65,20 +82,40 @@ struct PersistedProjectState {
 } // namespace
 
 CratesiftController::CratesiftController()
-    : analysis_engine_(makeAnalysisEngine()),
-      index_store_(analysis_engine_.indexPath()),
-      peak_store_(analysis_engine_.peaksPath()) {}
+    : index_store_(defaultIndexDir() / "index.bin"),
+      peak_store_(defaultIndexDir() / "peaks.bin") {}
 
 CratesiftController::~CratesiftController() {
-    if (engine_started_) {
-        analysis_engine_.shutdown();
-        engine_started_ = false;
+    terminated_.store(true);
+    analysis_engine_.reset();
+}
+
+AnalysisEngine* CratesiftController::analysisEngine() {
+    if (terminated_.load()) return nullptr;
+    if (!engine_ready_.load(std::memory_order_acquire)) ensureEngineStarted();
+    return analysis_engine_.get();
+}
+
+void CratesiftController::ensureEngineStarted() {
+    if (terminated_.load() || engine_ready_.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lock(engine_mutex_);
+    if (terminated_.load() || engine_ready_.load(std::memory_order_relaxed)) return;
+    analysis_engine_ = acquireSharedEngine();
+    if (analysis_engine_) {
+        if (analysis_engine_->start(true)) {
+            index_store_.setPath(analysis_engine_->indexPath());
+            peak_store_.setPath(analysis_engine_->peaksPath());
+        } else {
+            setStatus("Database unavailable: " + analysis_engine_->lastError());
+        }
     }
+    engine_ready_.store(true, std::memory_order_release);
 }
 
 tresult PLUGIN_API CratesiftController::initialize(FUnknown* context) {
     tresult result = EditControllerEx1::initialize(context);
     if (result != kResultOk) return result;
+    terminated_.store(false);
 
     parameters.addParameter(new RangeParameter(STR16("Pitch"), vstparam::kPitch, STR16("st"),
                                                -12.0, 12.0, 0.0, 0, ParameterInfo::kCanAutomate,
@@ -111,21 +148,16 @@ tresult PLUGIN_API CratesiftController::initialize(FUnknown* context) {
         std::error_code ec;
         if (!fs::exists(settingsFilePath(), ec)) saveAppSettings(loadAppSettings());
     }
-    if (analysis_engine_.start()) {
-        engine_started_ = true;
-        index_store_.setPath(analysis_engine_.indexPath());
-        peak_store_.setPath(analysis_engine_.peaksPath());
-    } else {
-        setStatus("Database unavailable: " + analysis_engine_.lastError());
-    }
     pushSessionToParameters();
     return kResultOk;
 }
 
 tresult PLUGIN_API CratesiftController::terminate() {
-    if (engine_started_) {
-        analysis_engine_.shutdown();
-        engine_started_ = false;
+    terminated_.store(true);
+    {
+        std::lock_guard<std::mutex> lock(engine_mutex_);
+        engine_ready_.store(false);
+        analysis_engine_.reset();
     }
     return EditControllerEx1::terminate();
 }
@@ -243,9 +275,17 @@ void CratesiftController::applyParamToSession(ParamID tag, double normalized) {
     }
 }
 
+void CratesiftController::invalidateProcessedRenders() {
+    render_generation_.fetch_add(1);
+    std::lock_guard<std::mutex> lock(render_mutex_);
+    rendered_paths_.clear();
+    last_render_request_signature_.clear();
+}
+
 tresult PLUGIN_API CratesiftController::setParamNormalized(ParamID tag, ParamValue value) {
     tresult result = EditControllerEx1::setParamNormalized(tag, value);
     applyParamToSession(tag, value);
+    invalidateProcessedRenders();
     vstmsg::WireParams wire = buildWire();
     sendToProcessor(vstmsg::kUpdateParams, [&](IAttributeList* attrs) {
         vstmsg::setBinaryAttr(attrs, "params", &wire, sizeof(wire));
@@ -269,6 +309,7 @@ void CratesiftController::previewSelectedSample(uint32_t snapshot_index, bool re
         session_.preview.trim_end_frame = 0;
         session_.preview.fade_in_frames = kDefaultFadeFrames;
         session_.preview.fade_out_frames = kDefaultFadeFrames;
+        invalidateProcessedRenders();
     }
 
     const vstmsg::WireParams wire = buildWire();
@@ -287,7 +328,6 @@ void CratesiftController::previewSelectedSample(uint32_t snapshot_index, bool re
         neighbours.emplace_back(snap->path(static_cast<uint32_t>(i)));
     }
     requestPrefetch(neighbours);
-    requestRender();
     setStatus("Preview: " + path);
 }
 
@@ -307,6 +347,8 @@ void CratesiftController::pollProcessor() {
 
 void CratesiftController::updatePreviewParams() {
     pushSessionToParameters();
+    // Any processed render cached for the selected sample is now stale.
+    invalidateProcessedRenders();
     const vstmsg::WireParams wire = buildWire();
     sendToProcessor(vstmsg::kUpdateParams, [&](IAttributeList* attrs) {
         vstmsg::setBinaryAttr(attrs, "params", &wire, sizeof(wire));
@@ -335,9 +377,11 @@ void CratesiftController::requestRender() {
         if (signature == last_render_request_signature_) return;
         last_render_request_signature_ = signature;
     }
+    const int64_t gen = static_cast<int64_t>(render_generation_.load());
     sendToProcessor(vstmsg::kRender, [&](IAttributeList* attrs) {
         vstmsg::setStringAttr(attrs, "path", current_source_path_);
         vstmsg::setBinaryAttr(attrs, "params", &wire, sizeof(wire));
+        vstmsg::setIntAttr(attrs, "gen", gen);
     });
 }
 
@@ -358,8 +402,9 @@ void CratesiftController::toggleFavorite(uint32_t snapshot_index) {
     if (!snap || !snap->valid() || snapshot_index >= snap->sampleCount()) return;
     const uint32_t id = snap->sampleId(snapshot_index);
     const bool next = !snap->isFavorite(snapshot_index);
-    if (analysis_engine_.setFavorite(static_cast<int64_t>(id), next)) {
-        analysis_engine_.markIndexDirty();
+    AnalysisEngine* engine = analysisEngine();
+    if (engine && engine->setFavorite(static_cast<int64_t>(id), next)) {
+        engine->markIndexDirty();
     }
 }
 
@@ -368,8 +413,9 @@ void CratesiftController::setCategoryOverride(uint32_t snapshot_index, uint16_t 
     auto snap = snapshot();
     if (!snap || !snap->valid() || snapshot_index >= snap->sampleCount()) return;
     const uint32_t id = snap->sampleId(snapshot_index);
-    if (analysis_engine_.setUserCategory(static_cast<int64_t>(id), category_id, sample_type)) {
-        analysis_engine_.markIndexDirty();
+    AnalysisEngine* engine = analysisEngine();
+    if (engine && engine->setUserCategory(static_cast<int64_t>(id), category_id, sample_type)) {
+        engine->markIndexDirty();
         setStatus(std::string("Category overridden: ") + categoryFullName(category_id));
     }
 }
@@ -390,11 +436,13 @@ tresult PLUGIN_API CratesiftController::notify(IMessage* message) {
     }
     if (std::strcmp(id, vstmsg::kRenderDone) == 0) {
         std::string src, out;
-        int64_t ok = 0;
+        int64_t ok = 0, gen = 0;
         vstmsg::getStringAttr(attrs, "src", src);
         vstmsg::getStringAttr(attrs, "out", out);
         vstmsg::getIntAttr(attrs, "ok", ok);
-        if (ok != 0 && !out.empty()) {
+        vstmsg::getIntAttr(attrs, "gen", gen);
+        if (ok != 0 && !out.empty() &&
+            static_cast<uint64_t>(gen) == render_generation_.load()) {
             std::lock_guard<std::mutex> lock(render_mutex_);
             rendered_paths_[src] = out;
         }
@@ -458,6 +506,7 @@ tresult PLUGIN_API CratesiftController::setState(IBStream* state) {
     session_.selected_sample_id = p.selected_sample_id;
     session_.window_width = std::clamp(p.window_width, 800.0f, 3000.0f);
     session_.window_height = std::clamp(p.window_height, 520.0f, 2000.0f);
+    invalidateProcessedRenders();
     pushSessionToParameters();
     return kResultOk;
 }
@@ -481,6 +530,7 @@ tresult PLUGIN_API CratesiftController::setComponentState(IBStream* state) {
     p.quantize_start = dsp.quantize != 0;
     p.stretch_clean_mode = dsp.clean_mode != 0;
     p.project_key = std::clamp(dsp.project_key, 0, 11);
+    invalidateProcessedRenders();
     pushSessionToParameters();
     return kResultOk;
 }

@@ -12,6 +12,7 @@
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
+#include "core/platform/native_dnd.hpp"
 #include "ui/app_view.hpp"
 #include "ui/theme.hpp"
 
@@ -39,6 +40,7 @@ struct PlatformRenderer::Impl {
     bool imgui_win32_ready = false;
     bool context_ready = false;
     bool running = false;
+    bool rendering = false; // reentrancy guard for WM_TIMER during modal drag loops
     std::unique_ptr<AppView> view;
 
     bool create_render_target() {
@@ -104,13 +106,27 @@ struct PlatformRenderer::Impl {
         if (w == width && h == height && render_target) return;
         width = w;
         height = h;
+        if (context) {
+            context->OMSetRenderTargets(0, nullptr, nullptr);
+            context->Flush();
+        }
         cleanup_render_target();
-        swap_chain->ResizeBuffers(0, static_cast<UINT>(w), static_cast<UINT>(h), DXGI_FORMAT_UNKNOWN, 0);
+        if (FAILED(swap_chain->ResizeBuffers(0, static_cast<UINT>(w), static_cast<UINT>(h),
+                                             DXGI_FORMAT_UNKNOWN, 0))) {
+            return;
+        }
         create_render_target();
     }
 
     void render_frame() {
-        if (!running || !swap_chain || !render_target || !view) return;
+        // Native OLE drag sessions pump a modal message loop; never re-enter an ImGui frame.
+        if (rendering) return;
+        if (!running || !swap_chain || !render_target || !view || !hwnd || !context_ready) return;
+        // Do not burn GPU/CPU while the editor is hidden/minimized or its host is iconic.
+        if (!IsWindowVisible(hwnd)) return;
+        HWND owner = GetParent(hwnd);
+        if (owner && IsIconic(owner)) return;
+        rendering = true;
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
@@ -123,7 +139,22 @@ struct PlatformRenderer::Impl {
         context->OMSetRenderTargets(1, &render_target, nullptr);
         context->ClearRenderTargetView(render_target, clear_color);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-        swap_chain->Present(1, 0);
+        // Non-blocking present: never stall the DAW UI thread on vsync.
+        const HRESULT hr = swap_chain->Present(0, 0);
+        if (FAILED(hr)) {
+            // Device removed/reset: stop drawing instead of spinning on a broken swap chain.
+            running = false;
+        }
+        // Start any OS drag AFTER the frame is complete and with rendering=true so
+        // WM_TIMER messages pumped inside DoDragDrop are ignored.
+        const std::string drag_path = view ? view->consumePendingDrag() : std::string();
+        if (!drag_path.empty() && hwnd) {
+            cratesift::platform::startFileDrag(hwnd, {drag_path}, true);
+            if (ImGui::GetCurrentContext() != nullptr) {
+                ImGui::GetIO().AddMouseButtonEvent(0, false);
+            }
+        }
+        rendering = false;
     }
 
     static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -133,14 +164,24 @@ struct PlatformRenderer::Impl {
             return TRUE;
         }
         auto* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-        if (msg == WM_LBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_RBUTTONDOWN) {
+        if (msg == WM_NCDESTROY) {
+            if (self) self->hwnd = nullptr;
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+        if (self && self->context_ready && self->running && !self->rendering &&
+            (msg == WM_LBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_RBUTTONDOWN)) {
             SetFocus(hwnd);
         }
-        if (ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam)) return TRUE;
+        if (self && self->context_ready && !self->rendering &&
+            ImGui::GetCurrentContext() != nullptr) {
+            if (ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam)) return TRUE;
+        }
         switch (msg) {
             case WM_SIZE:
-                if (self && wParam != SIZE_MINIMIZED) {
-                    self->resize(LOWORD(lParam), HIWORD(lParam));
+                if (self && self->running && wParam != SIZE_MINIMIZED) {
+                    const int w = static_cast<int>(LOWORD(lParam));
+                    const int h = static_cast<int>(HIWORD(lParam));
+                    if (w > 0 && h > 0) self->resize(w, h);
                 }
                 return 0;
             case WM_TIMER:
@@ -225,7 +266,7 @@ bool PlatformRenderer::attach(void* parent_handle, int width, int height) {
     d.running = true;
     ShowWindow(d.hwnd, SW_SHOW);
     UpdateWindow(d.hwnd);
-    SetTimer(d.hwnd, 1, 8, nullptr);
+    SetTimer(d.hwnd, 1, 16, nullptr);
     return true;
 }
 
@@ -233,7 +274,10 @@ void PlatformRenderer::detach() {
     if (!impl_) return;
     Impl& d = *impl_;
     d.running = false;
-    if (d.hwnd) KillTimer(d.hwnd, 1);
+    if (d.hwnd) {
+        KillTimer(d.hwnd, 1);
+        SetWindowLongPtrW(d.hwnd, GWLP_USERDATA, 0);
+    }
     d.view.reset();
     if (d.imgui_dx11_ready) {
         ImGui_ImplDX11_Shutdown();
@@ -244,8 +288,8 @@ void PlatformRenderer::detach() {
         d.imgui_win32_ready = false;
     }
     if (d.context_ready) {
-        ImGui::DestroyContext();
         d.context_ready = false;
+        ImGui::DestroyContext();
     }
     d.release_device();
     if (d.hwnd) {

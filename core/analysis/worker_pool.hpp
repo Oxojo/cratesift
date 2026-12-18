@@ -28,12 +28,15 @@ class AnalysisEngine {
 public:
     AnalysisEngine(std::filesystem::path db_path, std::filesystem::path index_dir,
                    std::filesystem::path model_path = {},
-                   std::filesystem::path onnx_runtime_hint = {});
+                   std::filesystem::path onnx_runtime_hint = {},
+                   int max_workers = 0);
     ~AnalysisEngine();
     AnalysisEngine(const AnalysisEngine&) = delete;
     AnalysisEngine& operator=(const AnalysisEngine&) = delete;
 
-    bool start();
+    // scan_existing delays background scanning of existing watched folders by
+    // a short grace period so plugin/DAW startup stays responsive.
+    bool start(bool scan_existing = true);
     void shutdown();
     bool isRunning() const;
 

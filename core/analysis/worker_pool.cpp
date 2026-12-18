@@ -53,6 +53,7 @@ struct AnalysisEngine::Impl {
     struct ScanRequest {
         int64_t folder_id = 0;
         std::string path;
+        int delay_ms = 0;
     };
     struct Stage3Item {
         int64_t sample_id = 0;
@@ -67,6 +68,7 @@ struct AnalysisEngine::Impl {
     fs::path peaks_path;
     fs::path model_path;
     fs::path onnx_runtime_hint;
+    int worker_hint = 0;
     Database db;
 
     bool started = false;
@@ -128,14 +130,17 @@ struct AnalysisEngine::Impl {
         return true;
     }
 
-    void requestScan(int64_t folder_id, const std::string& path) {
+    void requestScan(int64_t folder_id, const std::string& path, int delay_ms = 0) {
         {
             std::lock_guard<std::mutex> lock(scan_mutex);
             // Deduplicate queued requests for the same folder.
-            for (const auto& r : scan_requests) {
-                if (r.folder_id == folder_id) return;
+            for (auto& r : scan_requests) {
+                if (r.folder_id == folder_id) {
+                    if (r.delay_ms > delay_ms) r.delay_ms = delay_ms;
+                    return;
+                }
             }
-            scan_requests.push_back(ScanRequest{folder_id, path});
+            scan_requests.push_back(ScanRequest{folder_id, path, delay_ms});
         }
         scan_cv.notify_one();
     }
@@ -242,6 +247,7 @@ struct AnalysisEngine::Impl {
         std::unordered_set<std::string> seen_paths;
         seen_paths.reserve(files.size() * 2 + 1);
         std::unordered_set<int64_t> moved_ids;
+        bool db_changed = false;
 
         for (const auto& fe : files) {
             if (stop.load()) break;
@@ -263,7 +269,7 @@ struct AnalysisEngine::Impl {
                 if (unchanged) {
                     enqueueJob(row.id, fe.path);
                 } else {
-                    db.updateSampleFile(row.id, info);
+                    if (db.updateSampleFile(row.id, info)) db_changed = true;
                     enqueueJob(row.id, fe.path);
                 }
                 continue;
@@ -284,6 +290,7 @@ struct AnalysisEngine::Impl {
                     if (db.moveSample(candidate->id, info)) {
                         sample_id = candidate->id;
                         moved_ids.insert(candidate->id);
+                        db_changed = true;
                         // If analysis was already complete, preserve it and just update index.
                         if (candidate->analysis_stage < 2) enqueueJob(sample_id, fe.path);
                     }
@@ -291,7 +298,10 @@ struct AnalysisEngine::Impl {
             }
             if (sample_id < 0) {
                 sample_id = db.insertSample(info);
-                if (sample_id >= 0) enqueueJob(sample_id, fe.path);
+                if (sample_id >= 0) {
+                    db_changed = true;
+                    enqueueJob(sample_id, fe.path);
+                }
             }
         }
 
@@ -304,19 +314,20 @@ struct AnalysisEngine::Impl {
             if (!fs::exists(pathFromUtf8(row.path), exists_ec)) {
                 db.removeSample(row.id);
                 removed_any = true;
+                db_changed = true;
             }
         }
         db.setFolderLastScan(folder_id, static_cast<int64_t>(std::chrono::duration_cast<std::chrono::seconds>(
                                                                std::chrono::system_clock::now().time_since_epoch())
                                                                .count()));
-        if (removed_any || !files.empty()) markIndexDirty();
+        if (db_changed || removed_any) markIndexDirty();
         scanning.store(false);
-        index_cv.notify_one();
+        if (db_changed || removed_any) index_cv.notify_one();
     }
 
     void workerMain() {
 #ifdef _WIN32
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
 #endif
         while (true) {
             Job job;
@@ -342,7 +353,10 @@ struct AnalysisEngine::Impl {
         if (!row) return;
         const fs::path path = pathFromUtf8(job.path);
         Stage1Result s1 = Stage1Analyzer::analyze(path);
-        DecodeResult decoded = Decoder::decodeFile(path);
+        // Analysis only needs the first 10 seconds; cap decoded frames (<= ~42 s at 48 kHz)
+        // and use streaming file decoders so huge files never load completely into RAM.
+        constexpr uint32_t kAnalysisMaxFrames = 2'000'000;
+        DecodeResult decoded = Decoder::decodeFile(path, kAnalysisMaxFrames);
         if (!decoded.ok()) {
             SampleAnalysisUpdate u;
             u.sample_type = static_cast<uint8_t>(s1.type_hint);
@@ -359,6 +373,8 @@ struct AnalysisEngine::Impl {
         }
         Stage2Result s2 = Stage2Analyzer::analyze(*decoded.buffer, s1);
         uint32_t peak_slot = static_cast<uint32_t>(job.sample_id);
+        // Note: duration uses buffer.total_frames (full container length) while
+        // peaks/features use the capped head buffer.
         const bool peaks_stored = storePeaks(peaks_path, peak_slot, s2.peaks);
         SampleAnalysisUpdate update;
         update.duration_ms = s2.duration_ms;
@@ -379,6 +395,18 @@ struct AnalysisEngine::Impl {
         update.peak_offset = peaks_stored ? static_cast<int64_t>(peak_slot) : -1;
         db.updateAnalysis(job.sample_id, update);
         if (onnx_loaded) {
+            // Backpressure: bound queued log-Mel tensors (~55 KB each) so a large
+            // library cannot balloon memory while ONNX inference catches up.
+            for (;;) {
+                if (stop.load()) return;
+                bool has_room = false;
+                {
+                    std::lock_guard<std::mutex> lock(stage3_mutex);
+                    has_room = stage3_queue.size() < 128;
+                }
+                if (has_room) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
             Stage3Item item;
             item.sample_id = job.sample_id;
             item.stage1 = std::move(s1);
@@ -395,7 +423,7 @@ struct AnalysisEngine::Impl {
 
     void stage3Main() {
 #ifdef _WIN32
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
 #endif
         std::vector<Stage3Item> batch_items;
         std::vector<std::array<float, kLogMelInputSize>> inputs;
@@ -446,6 +474,9 @@ struct AnalysisEngine::Impl {
     }
 
     void scanMain() {
+#ifdef _WIN32
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
         while (true) {
             ScanRequest req;
             {
@@ -455,6 +486,12 @@ struct AnalysisEngine::Impl {
                 req = std::move(scan_requests.front());
                 scan_requests.pop_front();
             }
+            if (req.delay_ms > 0) {
+                auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(req.delay_ms);
+                while (!stop.load() && std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+            }
             while (paused.load() && !stop.load()) std::this_thread::sleep_for(std::chrono::milliseconds(100));
             if (stop.load()) return;
             scanFolder(req.folder_id, req.path);
@@ -462,6 +499,9 @@ struct AnalysisEngine::Impl {
     }
 
     void indexMain() {
+#ifdef _WIN32
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
         auto last_build = std::chrono::steady_clock::now() - std::chrono::seconds(10);
         while (!stop.load()) {
             {
@@ -472,7 +512,7 @@ struct AnalysisEngine::Impl {
             if (!index_dirty.load()) continue;
             const bool busy = active_jobs.load() > 0 || scanning.load();
             const auto now = std::chrono::steady_clock::now();
-            if (busy && now - last_build < std::chrono::seconds(2)) {
+            if (busy && now - last_build < std::chrono::seconds(5)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 continue;
             }
@@ -504,18 +544,19 @@ struct AnalysisEngine::Impl {
 };
 
 AnalysisEngine::AnalysisEngine(fs::path db_path, fs::path index_dir, fs::path model_path,
-                               fs::path onnx_runtime_hint)
+                               fs::path onnx_runtime_hint, int max_workers)
     : impl_(new Impl()) {
     impl_->db_path = std::move(db_path);
     impl_->index_dir = std::move(index_dir);
     impl_->peaks_path = impl_->index_dir / "peaks.bin";
     impl_->model_path = std::move(model_path);
     impl_->onnx_runtime_hint = std::move(onnx_runtime_hint);
+    impl_->worker_hint = max_workers;
 }
 
 AnalysisEngine::~AnalysisEngine() { shutdown(); }
 
-bool AnalysisEngine::start() {
+bool AnalysisEngine::start(bool scan_existing) {
     if (impl_->started) return true;
     std::error_code ec;
     fs::create_directories(impl_->db_path.parent_path(), ec);
@@ -530,7 +571,11 @@ bool AnalysisEngine::start() {
 
     unsigned hw = std::thread::hardware_concurrency();
     if (hw == 0) hw = 4;
-    const unsigned worker_count = std::clamp<unsigned>(hw / 2, 1, 6);
+    // Keep the background footprint light by default (2 workers); users can
+    // raise settings.json:max_workers up to 6 on large libraries.
+    const unsigned worker_count = impl_->worker_hint > 0
+                                      ? static_cast<unsigned>(std::clamp(impl_->worker_hint, 1, 6))
+                                      : std::clamp<unsigned>(hw / 4, 1, 2);
     for (unsigned i = 0; i < worker_count; ++i) {
         impl_->workers.emplace_back([this]() { impl_->workerMain(); });
     }
@@ -542,10 +587,17 @@ bool AnalysisEngine::start() {
     for (const auto& folder : folders) {
         if (!folder.enabled) continue;
         impl_->startWatcher(folder.id, folder.path);
-        impl_->requestScan(folder.id, folder.path);
+        if (scan_existing) {
+            // Delay the initial walk slightly so DAW/project startup completes first.
+            impl_->requestScan(folder.id, folder.path, 1200);
+        }
     }
-    impl_->index_dirty.store(true);
-    impl_->index_cv.notify_one();
+    // Only rebuild immediately when no runtime index exists yet; otherwise wait
+    // for real DB changes from scans/edits to avoid rewriting index.bin on every open.
+    const bool has_index = fs::exists(impl_->index_dir / "index.bin", ec) ||
+                           fs::exists(impl_->index_dir / "index.current", ec);
+    impl_->index_dirty.store(!has_index);
+    if (!has_index) impl_->index_cv.notify_one();
     return true;
 }
 

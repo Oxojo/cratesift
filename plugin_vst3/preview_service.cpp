@@ -4,6 +4,7 @@
 #include "core/audio/offline_renderer.hpp"
 #include "core/common/paths.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 
@@ -11,20 +12,24 @@ namespace cratesift::vst {
 
 PreviewService::PreviewService(PlaybackEngine& engine, std::filesystem::path render_cache_dir,
                                DawInfoProvider daw_provider, DawInfoCallback daw_callback,
-                               HostParamApplier param_applier, RenderCallback render_callback)
+                               HostParamApplier param_applier, RenderCallback render_callback,
+                               size_t preview_cache_bytes, uint64_t render_cache_limit_bytes)
     : engine_(engine),
       render_cache_dir_(std::move(render_cache_dir)),
       daw_provider_(std::move(daw_provider)),
       daw_callback_(std::move(daw_callback)),
       param_applier_(std::move(param_applier)),
-      render_callback_(std::move(render_callback)) {
+      render_callback_(std::move(render_callback)),
+      render_cache_limit_bytes_(render_cache_limit_bytes) {
     if (render_cache_dir_.empty()) render_cache_dir_ = renderCacheDir();
+    if (preview_cache_bytes >= 8ull * 1024 * 1024) cache_.setMaxBytes(preview_cache_bytes);
 }
 
 PreviewService::~PreviewService() { stop(); }
 
 void PreviewService::start() {
     if (running_) return;
+    OfflineRenderer::pruneCache(render_cache_dir_, render_cache_limit_bytes_);
     running_ = true;
     thread_ = std::thread([this]() { loop(); });
 }
@@ -95,12 +100,23 @@ void PreviewService::prefetch(const std::vector<std::string>& paths) {
     enqueue(std::move(t));
 }
 
-void PreviewService::render(const std::string& path, const vstmsg::WireParams& wire) {
+void PreviewService::render(const std::string& path, const vstmsg::WireParams& wire,
+                            int64_t generation) {
     Task t;
     t.type = TaskType::Render;
     t.path = path;
     t.wire = sanitizeWire(wire);
-    enqueue(std::move(t));
+    t.generation = generation;
+    // Coalesce pending renders: only the newest request matters for D&D.
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!running_) return;
+        tasks_.erase(std::remove_if(tasks_.begin(), tasks_.end(),
+                                    [](const Task& existing) { return existing.type == TaskType::Render; }),
+                     tasks_.end());
+        tasks_.push_back(std::move(t));
+    }
+    cv_.notify_one();
 }
 
 void PreviewService::resetEngine() {
@@ -193,7 +209,7 @@ void PreviewService::execute(const Task& task) {
             std::string error;
             auto buffer = cache_.getOrLoad(task.path, &error);
             if (!buffer) {
-                if (render_callback_) render_callback_(task.path, {}, false);
+                if (render_callback_) render_callback_(task.path, {}, false, task.generation);
                 break;
             }
             OfflineRenderSpec spec;
@@ -205,10 +221,10 @@ void PreviewService::execute(const Task& task) {
             bool ok = OfflineRenderer::renderToWav(*buffer, spec, out, &error);
             if (!ok) logWarn("offline render failed: " + error);
             if (render_callback_) {
-                render_callback_(task.path, ok ? utf8FromPath(out) : std::string(), ok);
+                render_callback_(task.path, ok ? utf8FromPath(out) : std::string(), ok, task.generation);
             }
             if (++render_counter_ % 16 == 0) {
-                OfflineRenderer::pruneCache(render_cache_dir_, 1024ull * 1024 * 1024);
+                OfflineRenderer::pruneCache(render_cache_dir_, render_cache_limit_bytes_);
             }
             break;
         }

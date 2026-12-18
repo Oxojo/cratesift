@@ -21,12 +21,14 @@ The UI is rendered with Dear ImGui directly on DirectX 11 (Windows) or Metal (ma
   - Audio thread never allocates, locks, or touches the filesystem.
   - Lock-free SPSC command and deferred-deallocation garbage queues via `moodycamel::ReaderWriterQueue`.
   - Decoder: `dr_wav` (PCM 8/16/24/32, float 32/64), `dr_flac`, `dr_mp3`, `stb_vorbis`, plus AIFF/AIFC PCM/float.
-  - Preview LRU cache (default 64 MB) with ±3 neighbour prefetching.
+  - Streaming file decoders (no whole-file read into RAM); analysis decodes the first 10 s head capped at 2M frames while preserving the container's full duration.
+  - Preview LRU cache (default 64 MB, configurable) with ±3 neighbour prefetching; preview decode capped (~125 s at 48 kHz) to protect DAW memory.
   - Tempo sync (`Off / Auto / On`) using `ProcessContext` with half/double auto-fit; clean Signalsmith Stretch or low-CPU Repitch (Hermite) mode.
   - Key sync (shortest semitone delta to project key), transport beat/bar quantized start.
   - Non-destructive trim, fade in/out, pitch (±12 st), gain (−24..+12 dB), reverse, mono, loop.
-  - Offline processed 32-bit float WAV render with deterministic cache path and LRU pruning.
+  - Offline processed 32-bit float WAV render with deterministic cache path and LRU pruning (rendered on demand only when processed D&D is requested, never eagerly on every selection).
 - **UI / UX**
+  - Background engine is shared across all plugin instances in the process, starts lazily only when an editor is opened, and delays the initial folder walk by 1.2 s at lowered thread priority.
   - Top bar with structured search, DAW BPM/transport display, project key, sync modes, and clickable analysis progress (pause/resume).
   - Sidebar with type filters, category tree with counts, watched folders, tags.
   - Virtualized sample list (`ImGuiListClipper`) with favorite, category badge, type, BPM, key, length, mini waveform, right-click category override.
@@ -196,13 +198,41 @@ Measured in this environment (MinGW GCC 15.2, Release, 100k samples):
 - VST3 validator: **47 passed, 0 failed**
 - GUI host integration test: view attached and rendered >300 frames over 2 s without crash
 
+## Performance & DAW stability tuning
+
+The plugin is designed to stay quiet unless the editor is visible and to avoid memory spikes on large libraries:
+
+- **Shared background engine**: all controller instances in a DAW process share one SQLite connection, one worker pool, one watcher set and one index coordinator. Loading 4 instances does not quadruple threads/scans.
+- **Lazy start**: `Controller::initialize()` only registers parameters/state. The analysis engine starts when an editor view is attached; the initial rescan is delayed 1.2 s and runs on below-normal/lowest-priority threads.
+- **Light default worker pool**: 2 workers by default (`settings.json` `"max_workers": 0` = auto `min(hw/4, 2)`; set 1–6 to override). Stage 3 queue is bounded to 128 tensors.
+- **No whole-file decoding**: WAV/FLAC/MP3/OGG use streaming file decoders. Background analysis caps decoded frames at 2,000,000 (~42 s @ 48 kHz, still covers 10 s head at 192 kHz); total duration is read from container metadata. Preview decode is capped at 6,000,000 frames (~125 s @ 48 kHz).
+- **Index rebuild throttling**: the initial open reuses an existing `index.bin` without rewriting it; full rebuilds happen only on real DB changes, debounced during heavy analysis (5 s).
+- **GUI thread friendly**: `Present(0, 0)` never blocks the DAW UI thread on vsync; timer is 16 ms; rendering is skipped when the editor window is hidden/minimized; WM_TIMER/destroy messages are guarded against stale ImGui contexts.
+- **Crash-safe native D&D**: OS drag sessions (`DoDragDrop` on Windows) pump a modal message loop. The drag is started only after the ImGui frame has been rendered, and a render reentrancy guard ignores WM_TIMER frames pumped during the drag, preventing recursive `ImGui::NewFrame()`/null-current-window crashes (the Ableton Live crash fixed in this revision).
+- **Lifecycle safety**: editor view holds a reference to the controller; shared engine shuts down only after the last controller/view is released; pending offline render requests are coalesced.
+
+Tune via `%LOCALAPPDATA%\SampleManager\settings.json`:
+
+```json
+{
+  "preview_cache_mb": 64,
+  "render_cache_mb": 1024,
+  "max_workers": 0,
+  "ui_scale": 1.0,
+  "onnx_model_path": "",
+  "onnx_runtime_path": ""
+}
+```
+
+If a previous build left a large/old `index.bin` or database, it remains compatible; to reset the library delete `%LOCALAPPDATA%\SampleManager\library.db*` and the `index` folder.
+
 ## Architecture notes
 
 - **Threads**
   1. Audio (`Processor::process`): only `PlaybackEngine::process`, atomics and lock-free queues.
   2. UI (DAW main thread): Dear ImGui, search, mmap snapshot swap, native D&D.
   3. Preview/Loader: decodes, prefetches LRU, drains deferred garbage, performs offline renders; the sole producer of audio commands.
-  4. Indexer/AI workers: `min(hw/2, 6)` low-priority threads; Stage 3 batches up to 64 tensors.
+  4. Indexer/AI workers: 2 low-priority threads by default (configurable up to 6); Stage 3 batches up to 64 tensors.
 - **Real-time memory safety**: buffers retired by the audio thread are moved to a garbage queue and released on the loader thread.
 - **Message flow**: UI-originated messages go to the processor on the UI thread; the preview thread never calls host connection points directly. The UI polls processor state/render results via `Cratesift.Poll`.
 - **Atomic index updates**: `index.bin.tmp` → `fsync`/`MoveFileExW(MOVEFILE_REPLACE_EXISTING)`; if a mapped file prevents replacement, `index_<gen>.bin` + atomic pointer file `index.current`.

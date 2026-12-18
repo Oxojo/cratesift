@@ -27,6 +27,7 @@ public:
     Steinberg::tresult PLUGIN_API terminate() SMTG_OVERRIDE;
     Steinberg::tresult PLUGIN_API setActive(Steinberg::TBool state) SMTG_OVERRIDE;
     Steinberg::tresult PLUGIN_API setupProcessing(Steinberg::Vst::ProcessSetup& setup) SMTG_OVERRIDE;
+    Steinberg::tresult PLUGIN_API setProcessing(Steinberg::TBool state) SMTG_OVERRIDE;
     Steinberg::tresult PLUGIN_API process(Steinberg::Vst::ProcessData& data) SMTG_OVERRIDE;
     Steinberg::tresult PLUGIN_API setBusArrangements(Steinberg::Vst::SpeakerArrangement* inputs,
                                                     Steinberg::int32 numIns,
@@ -44,7 +45,7 @@ private:
     void applyParamChange(Steinberg::Vst::ParamID tag, double normalized);
     void replyToPoll();
     void sendDawInfoToController();
-    void sendRenderDone(const std::string& src, const std::string& out, bool ok);
+    void sendRenderDone(const std::string& src, const std::string& out, bool ok, int64_t generation);
 
     PlaybackEngine engine_;
     std::unique_ptr<PreviewService> service_;
@@ -72,6 +73,7 @@ private:
     std::mutex render_reply_mutex_;
     bool render_reply_pending_ = false;
     bool render_reply_ok_ = false;
+    int64_t render_reply_generation_ = 0;
     std::string render_reply_src_;
     std::string render_reply_out_;
 

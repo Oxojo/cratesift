@@ -22,6 +22,9 @@ public:
 
     // Called from the renderer each frame. native_window is HWND / NSView* for native D&D.
     void draw(float width, float height, void* native_window);
+    // Returns a file drag requested during the last draw; the renderer starts the
+    // blocking OS drag session after the ImGui frame has been rendered.
+    std::string consumePendingDrag();
 
 private:
     struct PendingFolders {
@@ -96,6 +99,7 @@ private:
     bool grip_drag_started_ = false;
     bool folder_dialog_open_ = false;
 
+    std::string pending_drag_path_;
     std::string local_status_;
     double local_status_time_ = 0.0;
     float gain_db_ui_ = 0.0f;

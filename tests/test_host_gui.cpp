@@ -214,33 +214,8 @@ int main(int argc, char** argv) {
     data.outputs = &out_bus;
     data.processContext = &ctx;
 
-    // Wait briefly for the background analysis engine to index the two test files.
-    bool indexed = false;
-    for (int attempt = 0; attempt < 100; ++attempt) {
-        cratesift::Database db;
-        if (db.open(app_root / "SampleManager" / "library.db")) {
-            auto ids = db.allSampleIds();
-            if (ids.size() >= 2) {
-                bool all_done = true;
-                for (int64_t id : ids) {
-                    auto row = db.getSample(id);
-                    if (!row || row->analysis_stage < 2) { all_done = false; break; }
-                }
-                if (all_done) indexed = true;
-            }
-            db.close();
-        }
-        if (indexed) break;
-        pump_messages(50);
-    }
-    if (!indexed) {
-        std::printf("background analysis did not finish in time\n");
-        return 1;
-    }
-    // Let the debounced index rebuild settle.
-    pump_messages(500);
-
-    // Create parent window for the plugin view.
+    // Create parent window for the plugin view. The background engine starts lazily
+    // when the editor attaches (editor-open only), so attach before waiting for indexing.
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = host_wnd_proc;
@@ -273,7 +248,37 @@ int main(int argc, char** argv) {
     }
     SetWindowPos(parent, HWND_TOPMOST, 40, 40, vr.right - vr.left, vr.bottom - vr.top, SWP_SHOWWINDOW);
     SetForegroundWindow(parent);
-    pump_messages(500);
+
+    // Wait up to ~8 s for the delayed initial scan and the two analysis jobs to finish.
+    bool indexed = false;
+    for (int attempt = 0; attempt < 160; ++attempt) {
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        cratesift::Database db;
+        if (db.open(app_root / "SampleManager" / "library.db")) {
+            auto ids = db.allSampleIds();
+            if (ids.size() >= 2) {
+                bool all_done = true;
+                for (int64_t id : ids) {
+                    auto row = db.getSample(id);
+                    if (!row || row->analysis_stage < 2) { all_done = false; break; }
+                }
+                if (all_done) indexed = true;
+            }
+            db.close();
+        }
+        if (indexed) break;
+        pump_messages(50);
+    }
+    if (!indexed) {
+        std::printf("background analysis did not finish in time\n");
+        return 1;
+    }
+    // Let the debounced index rebuild settle.
+    pump_messages(700);
 
     // Find the child renderer window and click the first sample row.
     HWND child = GetWindow(parent, GW_CHILD);
@@ -287,16 +292,29 @@ int main(int argc, char** argv) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        if (!clicked && child && std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count() > 300) {
-            clicked = true;
-            // Row 0 in the center list: approx x=430, y=134 in the plugin view.
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+        if (child && !audio_observed && (elapsed_ms % 400) < 20 && elapsed_ms > 200) {
+            RECT cr{};
+            GetClientRect(child, &cr);
+            static bool printed_rect = false;
+            if (!printed_rect) {
+                std::printf("clicking child window %dx%d at t=%lld ms\n",
+                            static_cast<int>(cr.right - cr.left), static_cast<int>(cr.bottom - cr.top),
+                            static_cast<long long>(elapsed_ms));
+                printed_rect = true;
+            }
+            // Retry the first sample row (center of row 0 in the list panel).
+            // Move the real cursor too so ImGui's TrackMouseEvent does not emit WM_MOUSELEAVE.
+            POINT cursor_pos{430, 134};
+            ClientToScreen(child, &cursor_pos);
+            SetCursorPos(cursor_pos.x, cursor_pos.y);
             LPARAM pos = MAKELPARAM(430, 134);
             SendMessageW(child, WM_MOUSEMOVE, 0, pos);
+            pump_messages(30);
             SendMessageW(child, WM_LBUTTONDOWN, MK_LBUTTON, pos);
-            pump_messages(60);
-            SendMessageW(child, WM_LBUTTONDOWN, MK_LBUTTON, pos);
-            pump_messages(60);
+            pump_messages(40);
             SendMessageW(child, WM_LBUTTONUP, 0, pos);
+            pump_messages(60);
         }
         // Process audio and check for non-zero preview output after selection.
         std::memset(left, 0, sizeof(left));

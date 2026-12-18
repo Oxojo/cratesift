@@ -1,6 +1,7 @@
 #include "plugin_vst3/processor.hpp"
 
 #include "core/common/paths.hpp"
+#include "core/common/settings.hpp"
 #include "plugin_vst3/cids.hpp"
 #include "plugin_vst3/param_ids.hpp"
 #include "plugin_vst3/preview_service.hpp"
@@ -37,6 +38,11 @@ tresult PLUGIN_API CratesiftProcessor::initialize(FUnknown* context) {
     addAudioOutput(STR16("Stereo Out"), SpeakerArr::kStereo);
     processContextRequirements.needTempo().needProjectTimeMusic().needTransportState();
 
+    const AppSettings settings = loadAppSettings();
+    const size_t preview_cache_bytes =
+        static_cast<size_t>(std::clamp(settings.preview_cache_mb, 8, 2048)) * 1024ull * 1024ull;
+    const uint64_t render_cache_bytes =
+        static_cast<uint64_t>(std::clamp(settings.render_cache_mb, 32, 65536)) * 1024ull * 1024ull;
     service_ = std::make_unique<PreviewService>(
         engine_, renderCacheDir(),
         [this]() {
@@ -51,9 +57,10 @@ tresult PLUGIN_API CratesiftProcessor::initialize(FUnknown* context) {
             // Sent from the UI thread in replyToPoll() instead of from the loader thread.
         },
         [this](vstmsg::WireParams& wire) { applyHostAutomation(wire); },
-        [this](const std::string& src, const std::string& out, bool ok) {
-            sendRenderDone(src, out, ok);
-        });
+        [this](const std::string& src, const std::string& out, bool ok, int64_t generation) {
+            sendRenderDone(src, out, ok, generation);
+        },
+        preview_cache_bytes, render_cache_bytes);
     service_->start();
     initialized_ = true;
     return kResultOk;
@@ -80,6 +87,11 @@ tresult PLUGIN_API CratesiftProcessor::setupProcessing(ProcessSetup& setup) {
     tresult result = AudioEffect::setupProcessing(setup);
     if (result != kResultOk) return result;
     engine_.prepare(setup.sampleRate, std::max<uint32_t>(1024, static_cast<uint32_t>(setup.maxSamplesPerBlock)));
+    return kResultOk;
+}
+
+tresult PLUGIN_API CratesiftProcessor::setProcessing(TBool state) {
+    (void)state;
     return kResultOk;
 }
 
@@ -257,11 +269,13 @@ void CratesiftProcessor::sendDawInfoToController() {
     msg->release();
 }
 
-void CratesiftProcessor::sendRenderDone(const std::string& src, const std::string& out, bool ok) {
+void CratesiftProcessor::sendRenderDone(const std::string& src, const std::string& out, bool ok,
+                                        int64_t generation) {
     // Called on the preview/loader thread: only store the result safely.
     std::lock_guard<std::mutex> lock(render_reply_mutex_);
     render_reply_pending_ = true;
     render_reply_ok_ = ok;
+    render_reply_generation_ = generation;
     render_reply_src_ = src;
     render_reply_out_ = out;
 }
@@ -272,10 +286,12 @@ void CratesiftProcessor::replyToPoll() {
     std::string src, out;
     bool ok = false;
     bool pending = false;
+    int64_t generation = 0;
     {
         std::lock_guard<std::mutex> lock(render_reply_mutex_);
         pending = render_reply_pending_;
         ok = render_reply_ok_;
+        generation = render_reply_generation_;
         src = render_reply_src_;
         out = render_reply_out_;
         render_reply_pending_ = false;
@@ -288,6 +304,7 @@ void CratesiftProcessor::replyToPoll() {
     vstmsg::setStringAttr(attrs, "src", src);
     vstmsg::setStringAttr(attrs, "out", out);
     vstmsg::setIntAttr(attrs, "ok", ok ? 1 : 0);
+    vstmsg::setIntAttr(attrs, "gen", generation);
     sendMessage(msg);
     msg->release();
 }
@@ -331,9 +348,11 @@ tresult PLUGIN_API CratesiftProcessor::notify(IMessage* message) {
     } else if (std::strcmp(id, vstmsg::kRender) == 0) {
         std::string path;
         vstmsg::WireParams wire;
+        int64_t generation = 0;
         if (vstmsg::getStringAttr(attrs, "path", path) &&
             vstmsg::getBinaryAttr(attrs, "params", &wire, sizeof(wire))) {
-            service_->render(path, wire);
+            vstmsg::getIntAttr(attrs, "gen", generation);
+            service_->render(path, wire, generation);
             return kResultOk;
         }
     } else if (std::strcmp(id, vstmsg::kReset) == 0) {

@@ -37,9 +37,12 @@ public:
                                                      Steinberg::Vst::ParamValue value) SMTG_OVERRIDE;
     Steinberg::tresult PLUGIN_API notify(Steinberg::Vst::IMessage* message) SMTG_OVERRIDE;
 
+    // Starts the shared background engine lazily (called when the editor attaches).
+    void ensureEngineStarted();
+
     //--- ui::AppController ----------------------------------------------------
     ui::AppController* asAppController() { return this; }
-    AnalysisEngine* analysisEngine() override { return &analysis_engine_; }
+    AnalysisEngine* analysisEngine() override;
     MmapStore* indexStore() override { return &index_store_; }
     PeakStore* peakStore() override { return &peak_store_; }
     SearchEngine* searchEngine() override { return &search_engine_; }
@@ -68,11 +71,12 @@ private:
     double computeTempoRatio() const;
     void sendToProcessor(const char* message_id,
                          const std::function<void(Steinberg::Vst::IAttributeList*)>& fill);
+    void invalidateProcessedRenders();
     void pushSessionToParameters();
     void applyParamToSession(Steinberg::Vst::ParamID tag, double normalized);
     void rememberSampleMetadata(uint32_t snapshot_index);
 
-    AnalysisEngine analysis_engine_;
+    std::shared_ptr<AnalysisEngine> analysis_engine_;
     MmapStore index_store_;
     PeakStore peak_store_;
     SearchEngine search_engine_;
@@ -92,10 +96,13 @@ private:
     mutable std::mutex render_mutex_;
     std::unordered_map<std::string, std::string> rendered_paths_;
     std::string last_render_request_signature_;
+    std::atomic<uint64_t> render_generation_{0};
 
     mutable std::mutex status_mutex_;
     std::string status_text_;
-    bool engine_started_ = false;
+    std::mutex engine_mutex_;
+    std::atomic<bool> engine_ready_{false};
+    std::atomic<bool> terminated_{false};
     std::chrono::steady_clock::time_point last_poll_{};
 };
 

@@ -24,6 +24,7 @@ constexpr int kDefaultLogicalHeight = 780;
 } // namespace
 
 PlugView::PlugView(CratesiftController* controller) : controller_(controller) {
+    if (controller_) controller_->addRef();
     float w = static_cast<float>(kDefaultLogicalWidth);
     float h = static_cast<float>(kDefaultLogicalHeight);
     if (controller_) {
@@ -37,7 +38,13 @@ PlugView::PlugView(CratesiftController* controller) : controller_(controller) {
     rect_.bottom = static_cast<int32>(h);
 }
 
-PlugView::~PlugView() { removed(); }
+PlugView::~PlugView() {
+    removed();
+    if (controller_) {
+        controller_->release();
+        controller_ = nullptr;
+    }
+}
 
 tresult PLUGIN_API PlugView::isPlatformTypeSupported(FIDString type) {
     if (!type) return kResultFalse;
@@ -53,6 +60,8 @@ tresult PLUGIN_API PlugView::attached(void* parent, FIDString type) {
     if (!controller_ || !parent) return kResultFalse;
     if (isPlatformTypeSupported(type) != kResultTrue) return kResultFalse;
     removed();
+    // Start indexing/lazy scanning only when the editor is actually opened.
+    controller_->ensureEngineStarted();
     renderer_ = std::make_unique<RendererHolder>();
     renderer_->renderer = std::make_unique<ui::PlatformRenderer>(
         static_cast<ui::AppController*>(controller_), scale_);

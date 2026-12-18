@@ -77,7 +77,8 @@ Stage2Result Stage2Analyzer::analyze(const AudioBuffer& buffer, const Stage1Resu
     if (buffer.frames == 0 || buffer.sample_rate == 0) return result;
 
     const double sr = static_cast<double>(buffer.sample_rate);
-    result.duration_ms = static_cast<uint32_t>(std::llround(static_cast<double>(buffer.frames) * 1000.0 / sr));
+    const uint32_t logical_frames = buffer.total_frames > 0 ? buffer.total_frames : buffer.frames;
+    result.duration_ms = static_cast<uint32_t>(std::llround(static_cast<double>(logical_frames) * 1000.0 / sr));
     computePeaks(buffer, result.peaks);
 
     // Head: first 10 seconds max.
